@@ -35,6 +35,8 @@ pub enum PutOutcome {
 pub trait BlobStore: Send + Sync {
     async fn get(&self, digest: &Digest) -> anyhow::Result<Option<Blob>>;
     async fn put(&self, digest: &Digest, source: &Path) -> anyhow::Result<PutOutcome>;
+    /// Delete a blob's object. Deleting one that is already gone succeeds.
+    async fn delete(&self, digest: &Digest) -> anyhow::Result<()>;
 }
 
 pub async fn from_config(config: &Config) -> anyhow::Result<std::sync::Arc<dyn BlobStore>> {

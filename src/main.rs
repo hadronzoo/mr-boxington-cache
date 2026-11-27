@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod evict;
 mod metadata;
 mod metrics;
 mod model;
@@ -57,6 +58,17 @@ async fn main() -> Result<()> {
         "--max-spool-bytes must be 0 or at least --max-blob-bytes, or the largest uploads can never be spooled"
     );
     let blobs = storage::from_config(&config).await?;
+    if let Some(budget) = config.eviction_budget()? {
+        info!(?budget, "evicting blobs past the store budget");
+        tokio::spawn(evict::run(
+            evict::Evictor {
+                blobs: blobs.clone(),
+                metadata: metadata.clone(),
+                budget,
+            },
+            std::time::Duration::from_secs(config.evict_interval),
+        ));
+    }
     let state = server::AppState::new(
         blobs,
         metadata,

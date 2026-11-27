@@ -55,9 +55,7 @@ impl BlobStore for FilesystemStore {
         if tokio::fs::try_exists(&destination).await? {
             return Ok(PutOutcome::AlreadyExists);
         }
-        tokio::fs::create_dir_all(destination.parent().expect("blob path has parent")).await?;
-        let staging =
-            tempfile::NamedTempFile::new_in(destination.parent().expect("blob path has parent"))?;
+        let staging = staging_file(destination.parent().expect("blob path has parent")).await?;
         tokio::fs::copy(source, staging.path()).await?;
         // Without this, a crash can leave the rename durable but the data not,
         // and a truncated file under its final name is never replaced: every
@@ -74,5 +72,73 @@ impl BlobStore for FilesystemStore {
             }
             Err(error) => Err(error.error.into()),
         }
+    }
+
+    /// Also removes the blob's directory once it is empty, so evicted blobs
+    /// leave no directories behind.
+    async fn delete(&self, digest: &Digest) -> anyhow::Result<()> {
+        let path = self.path(digest)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Fails harmlessly while another size of this hash, or an upload's
+        // staging file, is in the directory.
+        let _ = tokio::fs::remove_dir(path.parent().expect("blob path has parent")).await;
+        Ok(())
+    }
+}
+
+/// A staging file in a blob's directory, creating the directory first.
+///
+/// A delete can remove the empty directory between the two steps, so a
+/// missing directory is created again. Once the staging file exists, the
+/// directory is not empty and stays.
+async fn staging_file(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut attempts = 0;
+    loop {
+        let created = match tokio::fs::create_dir_all(directory).await {
+            Ok(()) => tempfile::NamedTempFile::new_in(directory),
+            Err(error) => Err(error),
+        };
+        match created {
+            // Platforms report a removed directory with different errors.
+            Err(_) if attempts < 3 && !tokio::fs::try_exists(directory).await? => {
+                attempts += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Algorithm;
+
+    #[tokio::test]
+    async fn deletes_a_blob_and_its_empty_directory_then_stores_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FilesystemStore::new(root.path()).await.unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        tokio::fs::write(source.path(), b"blob").await.unwrap();
+        let digest = Digest {
+            algorithm: Algorithm::Blake3.into(),
+            hash: blake3::hash(b"blob").to_hex().to_string(),
+            size: 4,
+        };
+        store.put(&digest, source.path()).await.unwrap();
+        let directory = store.path(&digest).unwrap().parent().unwrap().to_owned();
+
+        store.delete(&digest).await.unwrap();
+        assert!(store.get(&digest).await.unwrap().is_none());
+        assert!(!directory.exists());
+        store.delete(&digest).await.unwrap();
+
+        assert_eq!(
+            store.put(&digest, source.path()).await.unwrap(),
+            PutOutcome::Created
+        );
     }
 }

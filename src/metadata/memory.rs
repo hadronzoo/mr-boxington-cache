@@ -4,7 +4,7 @@ use std::{
     sync::RwLock,
 };
 
-use super::{CommitOutcome, ManifestCommitOutcome, ManifestRecord, MetadataStore};
+use super::{CommitOutcome, ManifestCommitOutcome, ManifestRecord, MetadataStore, RegisterOutcome};
 use crate::model::{ActionResult, Digest, TaskActionManifest};
 use crate::storage::PutOutcome;
 
@@ -36,12 +36,12 @@ impl MetadataStore for MemoryMetadata {
         namespace: &str,
         digest: &Digest,
         _stored: PutOutcome,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RegisterOutcome> {
         self.blobs
             .write()
             .expect("metadata lock poisoned")
             .insert((namespace.to_owned(), digest.clone()));
-        Ok(())
+        Ok(RegisterOutcome::Registered)
     }
 
     async fn forget_blob(&self, namespace: &str, digest: &Digest) -> anyhow::Result<()> {

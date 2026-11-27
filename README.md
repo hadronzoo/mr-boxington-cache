@@ -288,7 +288,35 @@ Servers advertising `features.action_batch` answer `POST /v1/action-results:batc
 
 ### Bounding storage
 
-Blob storage is expired by the object store's lifecycle policy (an S3 bucket
+Set `MBX_CACHE_MAX_STORE_BYTES` to bound the store from inside the server, for
+any storage backend. It needs PostgreSQL metadata.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MBX_CACHE_MAX_STORE_BYTES` | `0` | Blob bytes past which a pass evicts; `0` never evicts |
+| `MBX_CACHE_EVICT_TO_BYTES` | 90% of the maximum | Bytes a pass evicts down to |
+| `MBX_CACHE_EVICT_SMALL_QUEUE_PERCENT` | `10` | Share of the maximum for the queue of new blobs |
+| `MBX_CACHE_EVICT_INTERVAL` | `60` | Seconds between passes |
+
+Eviction is S3-FIFO (Yang et al., SOSP 2023). A new blob joins a small FIFO
+queue; each served read, upload of a blob already held, or served action result
+naming it counts a use, up to 3. When the small queue is over its share, its
+oldest blob moves to the main queue if it was used and is evicted if not,
+leaving its key in a ghost queue no longer than the main queue. A blob uploaded
+again while its key is a ghost joins the main queue directly. The main queue's
+oldest blob goes back to its tail with one use fewer if it was used, and is
+evicted if not. Blobs built once and never fetched therefore leave first.
+
+The queues and per-queue byte counts live in PostgreSQL, so they survive
+restarts and no pass lists the store. Every replica runs passes; an advisory
+lock lets one choose victims at a time. A pass first removes, in one
+transaction, each victim's rows and the action results that name it at their
+top level, so it reads as a miss and clients upload it again; only then does it
+delete the objects. An upload that finds an object about to be deleted waits
+and puts it again, and answers 503 if the eviction stalls. Each pass logs
+`eviction pass` with the store size and what it evicted.
+
+Without a budget, blob storage is expired by the object store's lifecycle policy (an S3 bucket
 lifecycle rule, an Azure Blob lifecycle management rule, or a GCS Object
 Lifecycle Management rule); `mbx-cache` removes the metadata those objects
 leave behind and exits without serving:

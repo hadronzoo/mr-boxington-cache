@@ -100,4 +100,15 @@ impl BlobStore for S3Store {
             Err(error) => Err(error.into()),
         }
     }
+
+    /// S3 answers a delete of a missing key with success.
+    async fn delete(&self, digest: &Digest) -> anyhow::Result<()> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(self.key(digest))
+            .send()
+            .await?;
+        Ok(())
+    }
 }

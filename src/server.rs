@@ -37,7 +37,7 @@ use tower_http::{
 
 use crate::{
     auth::{Access, Authorizer},
-    metadata::{CommitOutcome, ManifestCommitOutcome, MetadataStore},
+    metadata::{CommitOutcome, ManifestCommitOutcome, MetadataStore, RegisterOutcome},
     metrics::Metrics,
     model::{
         ActionResult, Algorithm, Digest, Directory, RustcAction, RustcMetadata, TaskAction,
@@ -57,6 +57,11 @@ const ACCESS_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 /// Accesses held between flushes. Past this, new ones are dropped: each costs
 /// a little memory, and losing one only makes eviction less well informed.
 const MAX_PENDING_ACCESSES: usize = 100_000;
+/// How long an upload of a blob under eviction waits between puts. The
+/// eviction deletes the object within one pass, and the next put creates it.
+const EVICTION_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Puts an upload tries before it answers 503, about ten seconds.
+const EVICTION_RETRY_ATTEMPTS: u32 = 40;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -404,21 +409,43 @@ async fn put_blob(
             "content does not match the requested digest",
         ));
     }
-    let outcome = state
-        .blobs
-        .put(&digest, &path)
-        .await
-        .map_err(ApiError::internal)?;
-    state
-        .metadata
-        .register_blob(&namespace, &digest, outcome)
-        .await
-        .map_err(ApiError::internal)?;
+    let outcome = store_blob(&state, &namespace, &digest, &path).await?;
     state.metrics.inc_blob_upload();
     Ok(match outcome {
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::AlreadyExists => StatusCode::NO_CONTENT,
     })
+}
+
+/// Put a verified upload in storage and record that `namespace` holds it.
+///
+/// A put that finds the object of a blob under eviction cannot rely on it,
+/// because the eviction is about to delete it. The upload waits and puts
+/// again: once the object is gone, the put creates it and the blob re-enters
+/// the cache.
+async fn store_blob(
+    state: &AppState,
+    namespace: &str,
+    digest: &Digest,
+    source: &std::path::Path,
+) -> Result<PutOutcome, ApiError> {
+    for _ in 0..EVICTION_RETRY_ATTEMPTS {
+        let outcome = state
+            .blobs
+            .put(digest, source)
+            .await
+            .map_err(ApiError::internal)?;
+        match state
+            .metadata
+            .register_blob(namespace, digest, outcome)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            RegisterOutcome::Registered => return Ok(outcome),
+            RegisterOutcome::Evicting => tokio::time::sleep(EVICTION_RETRY_DELAY).await,
+        }
+    }
+    Err(ApiError::unavailable("blob is being evicted, retry later"))
 }
 
 #[derive(Serialize)]
@@ -611,16 +638,7 @@ impl PackFrame {
 
     /// Publish a verified frame as an ordinary blob upload.
     async fn store(self, state: &AppState, namespace: &str) -> Result<PutOutcome, ApiError> {
-        let outcome = state
-            .blobs
-            .put(&self.digest, self.temp.path())
-            .await
-            .map_err(ApiError::internal)?;
-        state
-            .metadata
-            .register_blob(namespace, &self.digest, outcome)
-            .await
-            .map_err(ApiError::internal)?;
+        let outcome = store_blob(state, namespace, &self.digest, self.temp.path()).await?;
         state.metrics.inc_blob_upload();
         Ok(outcome)
     }
@@ -864,6 +882,9 @@ async fn get_action_result(
     {
         Some(result) => {
             state.metrics.inc_action_hit();
+            state
+                .access
+                .record(&namespace, &named_blobs(std::slice::from_ref(&result)));
             Ok(Json(result))
         }
         None => {
@@ -871,6 +892,19 @@ async fn get_action_result(
             Err(ApiError::not_found("action result not found"))
         }
     }
+}
+
+/// The blobs results name at their top level.
+///
+/// A served result is a use of these, so eviction keeps them while their
+/// action is reused, even by clients that hold the blobs locally.
+fn named_blobs(results: &[ActionResult]) -> Vec<Digest> {
+    results
+        .iter()
+        .flat_map(|result| [&result.metadata, &result.output_root])
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -906,6 +940,7 @@ async fn batch_action_results(
         .get_batch(&namespace, &requested)
         .await
         .map_err(ApiError::internal)?;
+    state.access.record(&namespace, &named_blobs(&results));
     state.metrics.inc_action_batch(
         results.len() as u64,
         (requested.len() - results.len()) as u64,
@@ -950,6 +985,9 @@ async fn put_action_result(
         CommitOutcome::AlreadyExists => Ok(StatusCode::NO_CONTENT),
         CommitOutcome::Conflict => Err(ApiError::conflict(
             "an immutable action result already exists",
+        )),
+        CommitOutcome::MissingBlob => Err(ApiError::unprocessable(
+            "a blob the action result names was evicted",
         )),
     }
 }
@@ -2255,6 +2293,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_evicted_blob_reads_as_missing_until_the_client_uploads_it_again() {
+        let Some(metadata) = crate::metadata::PostgresMetadata::isolated_for_tests().await else {
+            return;
+        };
+        let metadata = Arc::new(metadata);
+        let directory = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(FilesystemStore::new(directory.path()).await.unwrap());
+        let auth = Authorizer::new(None, None, true, None).await.unwrap();
+        let app = router(AppState::new(
+            blobs.clone(),
+            metadata.clone(),
+            auth,
+            1024 * 1024,
+            8,
+            0,
+        ));
+        let digest = upload_blob(&app, b"evicted then uploaded again").await;
+
+        let evictor = crate::evict::Evictor {
+            blobs,
+            metadata,
+            budget: crate::evict::Budget {
+                max_store_bytes: 0,
+                evict_to_bytes: 0,
+                small_queue_bytes: 0,
+            },
+        };
+        assert_eq!(evictor.pass().await.unwrap().evicted_blobs, 1);
+        assert!(!blob_path(directory.path(), &digest).exists());
+
+        let uri = format!(
+            "/v1/blobs/{}/{}/{}",
+            digest.algorithm, digest.hash, digest.size
+        );
+        let response = app
+            .clone()
+            .oneshot(request("GET", uri.clone(), Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = serde_json::to_vec(&serde_json::json!({"digests":[digest]})).unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/blobs:missing".into(),
+                Body::from(body),
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["missing"], serde_json::json!([digest]));
+
+        upload_blob(&app, b"evicted then uploaded again").await;
+        let response = app
+            .oneshot(request("GET", uri, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"evicted then uploaded again");
+    }
+
+    #[tokio::test]
     async fn rejects_blob_pack_when_storage_object_is_oversized() {
         let (app, directory) = test_app().await;
         let stored = upload_blob(&app, b"cached output").await;
@@ -2781,6 +2885,10 @@ mod tests {
             self.finished
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             outcome
+        }
+
+        async fn delete(&self, digest: &Digest) -> anyhow::Result<()> {
+            self.inner.delete(digest).await
         }
     }
 
@@ -3593,7 +3701,7 @@ mod tests {
             namespace: &str,
             digest: &Digest,
             stored: PutOutcome,
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<RegisterOutcome> {
             self.inner.register_blob(namespace, digest, stored).await
         }
         async fn forget_blob(&self, namespace: &str, digest: &Digest) -> anyhow::Result<()> {

@@ -1,8 +1,13 @@
 use async_trait::async_trait;
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{
+    PgConnection, PgExecutor, PgPool, Row,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 use super::{
-    CommitOutcome, ManifestCommitOutcome, ManifestRecord, MetadataStore, PoolStats, SweepOutcome,
+    CommitOutcome, EvictionTarget, Fifo, Head, ManifestCommitOutcome, ManifestRecord,
+    MetadataStore, PoolStats, Queue, RegisterOutcome, StoreUsage, SweepOutcome, Verdict, Victim,
+    fifo::MAX_USES,
 };
 use crate::model::{ActionResult, Digest, TaskActionManifest};
 use crate::storage::PutOutcome;
@@ -19,6 +24,15 @@ pub struct PostgresMetadata {
 impl PostgresMetadata {
     pub async fn connect(
         url: &str,
+        max_connections: u32,
+        acquire_timeout: std::time::Duration,
+        max_lifetime: Option<std::time::Duration>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with(url.parse()?, max_connections, acquire_timeout, max_lifetime).await
+    }
+
+    async fn connect_with(
+        connect: PgConnectOptions,
         max_connections: u32,
         acquire_timeout: std::time::Duration,
         max_lifetime: Option<std::time::Duration>,
@@ -46,9 +60,46 @@ impl PostgresMetadata {
                 Box::pin(async move { Ok(keep) })
             });
         }
-        let pool = options.connect(url).await?;
+        let pool = options.connect_with(connect).await?;
         MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
+    }
+}
+
+#[cfg(test)]
+impl PostgresMetadata {
+    /// A store in a fresh schema of the test database, so that its eviction
+    /// sees no other test's blobs. `None` without a test database.
+    pub async fn isolated_for_tests() -> Option<Self> {
+        static SCHEMAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let url = std::env::var("MBX_CACHE_TEST_DATABASE_URL").ok()?;
+        let schema = format!(
+            "test_{}_{}",
+            std::process::id(),
+            SCHEMAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let shared = PgPool::connect(&url).await.expect("test database");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&shared)
+            .await
+            .expect("create a test schema");
+        Some(Self::in_schema(&url, &schema).await)
+    }
+
+    /// Another connection pool on the schema of an isolated store, as a
+    /// second replica or a restarted server would open.
+    pub async fn in_schema(url: &str, schema: &str) -> Self {
+        let options = url
+            .parse::<PgConnectOptions>()
+            .expect("test database URL")
+            .options([("search_path", schema)]);
+        Self::connect_with(options, 8, std::time::Duration::from_secs(30), None)
+            .await
+            .expect("connect to the test schema")
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 }
 
@@ -82,6 +133,450 @@ impl Retirement {
         *last = Some(std::time::Instant::now());
         true
     }
+}
+
+/// The class of the advisory lock that lets one replica at a time choose
+/// victims. The lock's other key is the schema, which the replicas share.
+const EVICTION_LOCK: i32 = 0x6d62_7865;
+
+/// Queue heads fetched per query while evicting.
+const HEAD_BATCH: u32 = 256;
+
+/// The key columns of some digests, to bind as arrays for `UNNEST`.
+fn digest_columns<'a>(
+    digests: impl IntoIterator<Item = &'a Digest>,
+) -> (Vec<String>, Vec<String>, Vec<i64>) {
+    let mut columns = (Vec::new(), Vec::new(), Vec::new());
+    for digest in digests {
+        columns.0.push(digest.algorithm.to_string());
+        columns.1.push(digest.hash.clone());
+        columns.2.push(digest.size as i64);
+    }
+    columns
+}
+
+fn row_digest(row: &sqlx::postgres::PgRow) -> anyhow::Result<Digest> {
+    Ok(Digest {
+        algorithm: row.try_get("algorithm")?,
+        hash: row.try_get("hash")?,
+        size: u64::try_from(row.try_get::<i64, _>("size")?)?,
+    })
+}
+
+fn row_victim(row: &sqlx::postgres::PgRow) -> anyhow::Result<Victim> {
+    Ok(Victim {
+        digest: row_digest(row)?,
+        position: row.try_get("position")?,
+    })
+}
+
+async fn read_usage(executor: impl PgExecutor<'_>) -> anyhow::Result<StoreUsage> {
+    let rows = sqlx::query(
+        "SELECT queue, sum(blobs)::bigint AS blobs, sum(bytes)::bigint AS bytes \
+         FROM store_usage GROUP BY queue",
+    )
+    .fetch_all(executor)
+    .await?;
+    let mut usage = StoreUsage::default();
+    for row in rows {
+        let blobs = u64::try_from(row.try_get::<i64, _>("blobs")?)?;
+        let bytes = u64::try_from(row.try_get::<i64, _>("bytes")?)?;
+        match row.try_get::<String, _>("queue")?.as_str() {
+            "small" => (usage.small_blobs, usage.small_bytes) = (blobs, bytes),
+            "main" => (usage.main_blobs, usage.main_bytes) = (blobs, bytes),
+            _ => usage.ghost_blobs = blobs,
+        }
+    }
+    Ok(usage)
+}
+
+/// Remove a key from the ghost queue, and name the queue its insert joins.
+async fn take_ghost(connection: &mut PgConnection, digest: &Digest) -> anyhow::Result<Queue> {
+    let ghost = sqlx::query(
+        "DELETE FROM ghost_blobs WHERE algorithm = $1 AND hash = $2 AND size = $3 RETURNING 1",
+    )
+    .bind(digest.algorithm.to_string())
+    .bind(&digest.hash)
+    .bind(digest.size as i64)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(if ghost.is_some() {
+        Queue::Main
+    } else {
+        Queue::Small
+    })
+}
+
+/// Count an upload as a use of its stored blob, or insert the blob.
+///
+/// A blob that eviction has marked keeps its mark when the put found its
+/// object, since the object may be deleted at any moment. A put that created
+/// the object ran after the eviction deleted the old one, so the blob enters
+/// the cache again as a new insert.
+async fn claim_stored_blob(
+    connection: &mut PgConnection,
+    digest: &Digest,
+    stored: PutOutcome,
+) -> anyhow::Result<RegisterOutcome> {
+    let key = (
+        digest.algorithm.to_string(),
+        &digest.hash,
+        digest.size as i64,
+    );
+    // A row another upload inserts between the lookup and the insert is
+    // locked by the second lookup.
+    for _ in 0..2 {
+        let evicting: Option<bool> = sqlx::query_scalar(
+            "SELECT evicting_since IS NOT NULL FROM stored_blobs \
+             WHERE algorithm = $1 AND hash = $2 AND size = $3 FOR UPDATE",
+        )
+        .bind(&key.0)
+        .bind(key.1)
+        .bind(key.2)
+        .fetch_optional(&mut *connection)
+        .await?;
+        match evicting {
+            Some(false) => {
+                sqlx::query(
+                    "UPDATE stored_blobs SET uses = uses + 1 \
+                     WHERE algorithm = $1 AND hash = $2 AND size = $3 AND uses < $4",
+                )
+                .bind(&key.0)
+                .bind(key.1)
+                .bind(key.2)
+                .bind(MAX_USES)
+                .execute(&mut *connection)
+                .await?;
+                return Ok(RegisterOutcome::Registered);
+            }
+            Some(true) if stored == PutOutcome::AlreadyExists => {
+                return Ok(RegisterOutcome::Evicting);
+            }
+            Some(true) => {
+                let queue = take_ghost(connection, digest).await?;
+                sqlx::query(
+                    "UPDATE stored_blobs \
+                     SET evicting_since = NULL, queue = $4, uses = 0, \
+                         position = nextval('stored_blob_positions') \
+                     WHERE algorithm = $1 AND hash = $2 AND size = $3",
+                )
+                .bind(&key.0)
+                .bind(key.1)
+                .bind(key.2)
+                .bind(queue.as_str())
+                .execute(&mut *connection)
+                .await?;
+                return Ok(RegisterOutcome::Registered);
+            }
+            None => {
+                // Insert before consuming the ghost, so the ghost is only
+                // ever locked by the transaction that holds the new row.
+                let inserted = sqlx::query(
+                    "INSERT INTO stored_blobs (algorithm, hash, size, queue, position) \
+                     VALUES ($1, $2, $3, 'small', nextval('stored_blob_positions')) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&key.0)
+                .bind(key.1)
+                .bind(key.2)
+                .execute(&mut *connection)
+                .await?
+                .rows_affected();
+                if inserted == 0 {
+                    continue;
+                }
+                if take_ghost(connection, digest).await? == Queue::Main {
+                    sqlx::query(
+                        "UPDATE stored_blobs SET queue = 'main' \
+                         WHERE algorithm = $1 AND hash = $2 AND size = $3",
+                    )
+                    .bind(&key.0)
+                    .bind(key.1)
+                    .bind(key.2)
+                    .execute(&mut *connection)
+                    .await?;
+                }
+                return Ok(RegisterOutcome::Registered);
+            }
+        }
+    }
+    anyhow::bail!("stored blob row kept changing during registration")
+}
+
+/// The oldest heads of a queue, locked for this eviction.
+///
+/// A head another transaction holds is skipped rather than waited for; it
+/// stays at the head for the next eviction.
+async fn queue_heads(
+    connection: &mut PgConnection,
+    queue: Queue,
+    limit: u32,
+) -> anyhow::Result<Vec<(Digest, Head)>> {
+    let rows = sqlx::query(
+        "SELECT algorithm, hash, size, uses FROM stored_blobs \
+         WHERE queue = $1 AND evicting_since IS NULL \
+         ORDER BY position LIMIT $2 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(queue.as_str())
+    .bind(i64::from(limit))
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let digest = row_digest(row)?;
+            let head = Head {
+                size: digest.size,
+                uses: row.try_get("uses")?,
+            };
+            Ok((digest, head))
+        })
+        .collect()
+}
+
+/// Move judged heads to their queue's tail with the given assignments, in
+/// the order they were judged. Returns the rows it moved.
+async fn requeue(
+    connection: &mut PgConnection,
+    digests: &[Digest],
+    assignments: &str,
+) -> anyhow::Result<Vec<sqlx::postgres::PgRow>> {
+    if digests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (algorithms, hashes, sizes) = digest_columns(digests);
+    let statement = format!(
+        "WITH ordered AS ( \
+             SELECT algorithm, hash, size, nextval('stored_blob_positions') AS position \
+             FROM UNNEST($1::text[], $2::text[], $3::bigint[]) WITH ORDINALITY \
+                  AS judged(algorithm, hash, size, ordinality) \
+             ORDER BY ordinality \
+         ) \
+         UPDATE stored_blobs AS blobs SET position = ordered.position, {assignments} \
+         FROM ordered \
+         WHERE blobs.algorithm = ordered.algorithm \
+           AND blobs.hash = ordered.hash \
+           AND blobs.size = ordered.size \
+         RETURNING blobs.algorithm, blobs.hash, blobs.size, blobs.position"
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(statement))
+        .bind(algorithms)
+        .bind(hashes)
+        .bind(sizes)
+        .fetch_all(&mut *connection)
+        .await?)
+}
+
+/// Apply one queue's verdicts, and return the victims they mark.
+async fn apply_verdicts(
+    connection: &mut PgConnection,
+    queue: Queue,
+    verdicts: &[(Digest, Verdict)],
+) -> anyhow::Result<Vec<Victim>> {
+    let with = |wanted: Verdict| {
+        verdicts
+            .iter()
+            .filter(move |(_, verdict)| *verdict == wanted)
+            .map(|(digest, _)| digest.clone())
+            .collect::<Vec<_>>()
+    };
+    requeue(
+        connection,
+        &with(Verdict::Promote),
+        "queue = 'main', uses = 0",
+    )
+    .await?;
+    requeue(connection, &with(Verdict::Rotate), "uses = blobs.uses - 1").await?;
+
+    let evicted = with(Verdict::Evict);
+    let victims = requeue(connection, &evicted, "evicting_since = now()")
+        .await?
+        .iter()
+        .map(row_victim)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if queue == Queue::Small && !evicted.is_empty() {
+        let (algorithms, hashes, sizes) = digest_columns(&evicted);
+        sqlx::query(
+            "INSERT INTO ghost_blobs (algorithm, hash, size, position) \
+             SELECT algorithm, hash, size, nextval('stored_blob_positions') \
+             FROM UNNEST($1::text[], $2::text[], $3::bigint[]) WITH ORDINALITY \
+                  AS evicted(algorithm, hash, size, ordinality) \
+             ORDER BY ordinality \
+             ON CONFLICT (algorithm, hash, size) DO UPDATE SET position = EXCLUDED.position",
+        )
+        .bind(algorithms)
+        .bind(hashes)
+        .bind(sizes)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(victims)
+}
+
+/// Make victims read as misses: drop their namespace rows and the action
+/// results that name them at their top level.
+async fn hide_victims(connection: &mut PgConnection, victims: &[Victim]) -> anyhow::Result<()> {
+    let (algorithms, hashes, sizes) = digest_columns(victims.iter().map(|victim| &victim.digest));
+    // Lock in key order, as a committing action result does, so the two
+    // cannot deadlock.
+    sqlx::query(
+        "SELECT 1 FROM namespace_blobs AS blobs \
+         JOIN UNNEST($1::text[], $2::text[], $3::bigint[]) AS victim(algorithm, hash, size) \
+           ON blobs.algorithm = victim.algorithm \
+          AND blobs.hash = victim.hash \
+          AND blobs.size = victim.size \
+         ORDER BY blobs.namespace, blobs.algorithm, blobs.hash, blobs.size \
+         FOR UPDATE OF blobs",
+    )
+    .bind(&algorithms)
+    .bind(&hashes)
+    .bind(&sizes)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "DELETE FROM namespace_blobs AS blobs \
+         USING UNNEST($1::text[], $2::text[], $3::bigint[]) AS victim(algorithm, hash, size) \
+         WHERE blobs.algorithm = victim.algorithm \
+           AND blobs.hash = victim.hash \
+           AND blobs.size = victim.size",
+    )
+    .bind(&algorithms)
+    .bind(&hashes)
+    .bind(&sizes)
+    .execute(&mut *connection)
+    .await?;
+
+    // One statement per reference, so each can use its expression index.
+    for reference in ["output_root", "metadata"] {
+        let statement = format!(
+            "DELETE FROM action_results AS results \
+             USING UNNEST($1::text[], $2::text[], $3::bigint[]) AS victim(algorithm, hash, size) \
+             WHERE results.result -> '{reference}' ->> 'hash' = victim.hash \
+               AND results.result -> '{reference}' ->> 'algorithm' = victim.algorithm \
+               AND (results.result -> '{reference}' ->> 'size')::bigint = victim.size"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(&algorithms)
+            .bind(&hashes)
+            .bind(&sizes)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Keep no more ghost keys than the main queue has blobs, oldest out first.
+///
+/// A ghost an upload is consuming is skipped, since waiting for it could
+/// deadlock with that upload's counter update.
+async fn trim_ghosts(connection: &mut PgConnection) -> anyhow::Result<()> {
+    let usage = read_usage(&mut *connection).await?;
+    let excess = usage.ghost_blobs.saturating_sub(usage.main_blobs);
+    if excess == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM ghost_blobs WHERE (algorithm, hash, size) IN ( \
+             SELECT algorithm, hash, size FROM ghost_blobs ORDER BY position LIMIT $1 \
+             FOR UPDATE SKIP LOCKED \
+         )",
+    )
+    .bind(i64::try_from(excess)?)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Times a transaction that PostgreSQL ended as a deadlock is tried again.
+const MAX_DEADLOCK_RETRIES: u32 = 3;
+
+fn is_deadlock(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|error| error.as_database_error())
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "40P01")
+}
+
+impl PostgresMetadata {
+    /// One attempt of `evict`, in one transaction.
+    async fn try_evict(&self, target: &EvictionTarget) -> anyhow::Result<Vec<Victim>> {
+        let mut transaction = self.pool.begin().await?;
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext(current_schema()))")
+                .bind(EVICTION_LOCK)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if !locked {
+            return Ok(Vec::new());
+        }
+
+        let mut fifo = Fifo::new(read_usage(&mut *transaction).await?, *target);
+        let mut victims = Vec::new();
+        while let Some(queue) = fifo.next_queue() {
+            let limit = fifo.remaining().min(HEAD_BATCH);
+            let heads = queue_heads(&mut transaction, queue, limit).await?;
+            if heads.is_empty() {
+                fifo.drained(queue);
+                continue;
+            }
+            let mut verdicts = Vec::with_capacity(heads.len());
+            for (digest, head) in heads {
+                if fifo.next_queue() != Some(queue) {
+                    break;
+                }
+                verdicts.push((digest, fifo.judge(queue, head)));
+            }
+            victims.extend(apply_verdicts(&mut transaction, queue, &verdicts).await?);
+        }
+
+        if !victims.is_empty() {
+            hide_victims(&mut transaction, &victims).await?;
+            trim_ghosts(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(victims)
+    }
+
+    /// One attempt of `register_blob`, in one transaction.
+    async fn try_register_blob(
+        &self,
+        namespace: &str,
+        digest: &Digest,
+        stored: PutOutcome,
+    ) -> anyhow::Result<RegisterOutcome> {
+        let mut transaction = self.pool.begin().await?;
+        if claim_stored_blob(&mut transaction, digest, stored).await? == RegisterOutcome::Evicting {
+            return Ok(RegisterOutcome::Evicting);
+        }
+        sqlx::query(
+            "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE \
+             SET created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
+                 last_accessed_at = now()",
+        )
+        .bind(namespace)
+        .bind(digest.algorithm.to_string())
+        .bind(&digest.hash)
+        .bind(digest.size as i64)
+        .bind(matches!(stored, PutOutcome::Created))
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(RegisterOutcome::Registered)
+    }
+}
+
+/// Whether a commit repeats the result already held or contradicts it.
+fn compare_results(
+    existing: &ActionResult,
+    encoded: &serde_json::Value,
+) -> anyhow::Result<CommitOutcome> {
+    Ok(if serde_json::to_value(existing)? == *encoded {
+        CommitOutcome::AlreadyExists
+    } else {
+        CommitOutcome::Conflict
+    })
 }
 
 fn representable_digests(digests: &[Digest]) -> Vec<(&Digest, i64)> {
@@ -194,6 +689,78 @@ impl MetadataStore for PostgresMetadata {
         })
     }
 
+    async fn store_usage(&self) -> anyhow::Result<StoreUsage> {
+        read_usage(&self.pool).await
+    }
+
+    async fn evict(&self, target: &EvictionTarget) -> anyhow::Result<Vec<Victim>> {
+        // An eviction and an upload update the same counters in different
+        // orders, so PostgreSQL may end one of them as a deadlock.
+        let mut attempts = 0;
+        loop {
+            match self.try_evict(target).await {
+                Err(error) if attempts < MAX_DEADLOCK_RETRIES && is_deadlock(&error) => {
+                    attempts += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn restart_stale_evictions(
+        &self,
+        older_than: std::time::Duration,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Victim>> {
+        sqlx::query(
+            "UPDATE stored_blobs AS blobs \
+             SET evicting_since = now(), position = nextval('stored_blob_positions') \
+             FROM ( \
+                 SELECT algorithm, hash, size FROM stored_blobs \
+                 WHERE evicting_since < now() - make_interval(secs => $1) \
+                 ORDER BY evicting_since LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) AS stale \
+             WHERE blobs.algorithm = stale.algorithm \
+               AND blobs.hash = stale.hash \
+               AND blobs.size = stale.size \
+             RETURNING blobs.algorithm, blobs.hash, blobs.size, blobs.position",
+        )
+        .bind(older_than.as_secs_f64())
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(row_victim)
+        .collect()
+    }
+
+    async fn forget_evicted(&self, victims: &[Victim]) -> anyhow::Result<u64> {
+        let (algorithms, hashes, sizes) =
+            digest_columns(victims.iter().map(|victim| &victim.digest));
+        let positions = victims
+            .iter()
+            .map(|victim| victim.position)
+            .collect::<Vec<_>>();
+        Ok(sqlx::query(
+            "DELETE FROM stored_blobs AS blobs \
+             USING UNNEST($1::text[], $2::text[], $3::bigint[], $4::bigint[]) \
+                   AS victim(algorithm, hash, size, position) \
+             WHERE blobs.algorithm = victim.algorithm \
+               AND blobs.hash = victim.hash \
+               AND blobs.size = victim.size \
+               AND blobs.position = victim.position \
+               AND blobs.evicting_since IS NOT NULL",
+        )
+        .bind(algorithms)
+        .bind(hashes)
+        .bind(sizes)
+        .bind(positions)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
     fn pool_stats(&self) -> Option<PoolStats> {
         Some(PoolStats {
             max: self.pool.options().get_max_connections(),
@@ -217,23 +784,61 @@ impl MetadataStore for PostgresMetadata {
             .collect::<Vec<_>>();
         let sizes = digests.iter().map(|(_, size)| *size).collect::<Vec<_>>();
         // Skip blobs touched recently so a frequently served blob costs at most
-        // one write per interval rather than one per read.
+        // one write per interval rather than one per read. Rows another
+        // transaction holds, such as an eviction, are skipped too: an access
+        // is best-effort, and waiting could deadlock with that transaction.
         sqlx::query(
             "UPDATE namespace_blobs AS blobs \
              SET last_accessed_at = now() \
-             FROM UNNEST($2::text[], $3::text[], $4::bigint[]) \
-                  AS requested(algorithm, hash, size) \
-             WHERE blobs.namespace = $1 \
-               AND blobs.algorithm = requested.algorithm \
-               AND blobs.hash = requested.hash \
-               AND blobs.size = requested.size \
-               AND blobs.last_accessed_at < now() - $5::interval",
+             FROM ( \
+                 SELECT blobs.namespace, blobs.algorithm, blobs.hash, blobs.size \
+                 FROM namespace_blobs AS blobs \
+                 JOIN UNNEST($2::text[], $3::text[], $4::bigint[]) \
+                      AS requested(algorithm, hash, size) \
+                   ON blobs.algorithm = requested.algorithm \
+                  AND blobs.hash = requested.hash \
+                  AND blobs.size = requested.size \
+                 WHERE blobs.namespace = $1 \
+                   AND blobs.last_accessed_at < now() - $5::interval \
+                 FOR UPDATE OF blobs SKIP LOCKED \
+             ) AS stale \
+             WHERE blobs.namespace = stale.namespace \
+               AND blobs.algorithm = stale.algorithm \
+               AND blobs.hash = stale.hash \
+               AND blobs.size = stale.size",
         )
         .bind(namespace)
-        .bind(algorithms)
-        .bind(hashes)
-        .bind(sizes)
+        .bind(&algorithms)
+        .bind(&hashes)
+        .bind(&sizes)
         .bind(ACCESS_REFRESH_INTERVAL)
+        .execute(&self.pool)
+        .await?;
+
+        // A hit on the stored blob, for eviction. Reads arrive here batched
+        // per flush, and a blob already at the most uses costs no write.
+        sqlx::query(
+            "UPDATE stored_blobs AS blobs \
+             SET uses = blobs.uses + 1 \
+             FROM ( \
+                 SELECT blobs.algorithm, blobs.hash, blobs.size \
+                 FROM stored_blobs AS blobs \
+                 JOIN UNNEST($1::text[], $2::text[], $3::bigint[]) \
+                      AS requested(algorithm, hash, size) \
+                   ON blobs.algorithm = requested.algorithm \
+                  AND blobs.hash = requested.hash \
+                  AND blobs.size = requested.size \
+                 WHERE blobs.uses < $4 AND blobs.evicting_since IS NULL \
+                 FOR UPDATE OF blobs SKIP LOCKED \
+             ) AS used \
+             WHERE blobs.algorithm = used.algorithm \
+               AND blobs.hash = used.hash \
+               AND blobs.size = used.size",
+        )
+        .bind(&algorithms)
+        .bind(&hashes)
+        .bind(&sizes)
+        .bind(MAX_USES)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -244,7 +849,7 @@ impl MetadataStore for PostgresMetadata {
         namespace: &str,
         digest: &Digest,
         stored: PutOutcome,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RegisterOutcome> {
         // `created_at` has to track the object's age in storage, since that is
         // what a lifecycle rule expires and what `sweep` follows. An upload
         // that wrote the object restarts both, so the row follows it; one
@@ -257,21 +862,22 @@ impl MetadataStore for PostgresMetadata {
         // the object is already partway to its expiry, so it can outlive the
         // object by up to the retention window. The next sweep after that
         // removes it.
-        sqlx::query(
-            "INSERT INTO namespace_blobs (namespace, algorithm, hash, size) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (namespace, algorithm, hash, size) DO UPDATE \
-             SET created_at = CASE WHEN $5 THEN now() ELSE namespace_blobs.created_at END, \
-                 last_accessed_at = now()",
-        )
-        .bind(namespace)
-        .bind(digest.algorithm.to_string())
-        .bind(&digest.hash)
-        .bind(digest.size as i64)
-        .bind(matches!(stored, PutOutcome::Created))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        //
+        // The stored row goes first and stays locked to the commit, so an
+        // eviction cannot hide the blob between the two writes.
+        //
+        // An eviction locks counters, then ghosts; a registration may lock a
+        // ghost, then a counter. PostgreSQL ends such a deadlock by failing
+        // one transaction, and a failed registration tries again.
+        let mut attempts = 0;
+        loop {
+            match self.try_register_blob(namespace, digest, stored).await {
+                Err(error) if attempts < MAX_DEADLOCK_RETRIES && is_deadlock(&error) => {
+                    attempts += 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn forget_blob(&self, namespace: &str, digest: &Digest) -> anyhow::Result<()> {
@@ -357,21 +963,58 @@ impl MetadataStore for PostgresMetadata {
         result: &ActionResult,
     ) -> anyhow::Result<CommitOutcome> {
         let encoded = serde_json::to_value(result)?;
+        if let Some(existing) = self.get(namespace, action).await? {
+            return compare_results(&existing, &encoded);
+        }
+
+        // The request checked every blob the result names, but an eviction
+        // may have hidden one since. Locking the top-level ones' rows makes
+        // an eviction wait for this commit, which it then sees and removes,
+        // or makes this commit see the eviction.
+        let mut references = [result.metadata.as_ref(), result.output_root.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        references
+            .sort_by(|a, b| (&a.algorithm, &a.hash, a.size).cmp(&(&b.algorithm, &b.hash, b.size)));
+        references.dedup();
+        let mut transaction = self.pool.begin().await?;
+        if !references.is_empty() {
+            let (algorithms, hashes, sizes) = digest_columns(references.iter().copied());
+            let held = sqlx::query(
+                "SELECT 1 FROM namespace_blobs AS blobs \
+                 JOIN UNNEST($2::text[], $3::text[], $4::bigint[]) AS referenced(algorithm, hash, size) \
+                   ON blobs.algorithm = referenced.algorithm \
+                  AND blobs.hash = referenced.hash \
+                  AND blobs.size = referenced.size \
+                 WHERE blobs.namespace = $1 \
+                 ORDER BY blobs.namespace, blobs.algorithm, blobs.hash, blobs.size \
+                 FOR KEY SHARE OF blobs",
+            )
+            .bind(namespace)
+            .bind(algorithms)
+            .bind(hashes)
+            .bind(sizes)
+            .fetch_all(&mut *transaction)
+            .await?
+            .len();
+            if held < references.len() {
+                return Ok(CommitOutcome::MissingBlob);
+            }
+        }
         let inserted = sqlx::query("INSERT INTO action_results (namespace, algorithm, hash, size, result) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
             .bind(namespace).bind(action.algorithm.to_string()).bind(&action.hash).bind(action.size as i64).bind(&encoded)
-            .execute(&self.pool).await?.rows_affected();
+            .execute(&mut *transaction).await?.rows_affected();
+        transaction.commit().await?;
         if inserted == 1 {
             return Ok(CommitOutcome::Created);
         }
-        let existing = self
-            .get(namespace, action)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("action result disappeared after conflict"))?;
-        if serde_json::to_value(existing)? == encoded {
-            Ok(CommitOutcome::AlreadyExists)
-        } else {
-            Ok(CommitOutcome::Conflict)
-        }
+        // Another commit won the race; an eviction may also have removed
+        // its result since, which leaves a miss.
+        let Some(existing) = self.get(namespace, action).await? else {
+            return Ok(CommitOutcome::MissingBlob);
+        };
+        compare_results(&existing, &encoded)
     }
 
     async fn get_manifest(

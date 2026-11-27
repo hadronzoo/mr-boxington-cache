@@ -151,6 +151,59 @@ pub struct Config {
     /// leaves it unbounded. An upload past it gets 503 and Retry-After.
     #[arg(long, env = "MBX_CACHE_MAX_SPOOL_BYTES", default_value_t = 0)]
     pub max_spool_bytes: u64,
+
+    /// Bytes of blobs the store may hold before the server evicts some; 0
+    /// never evicts. Eviction needs PostgreSQL metadata. See README.md.
+    #[arg(long, env = "MBX_CACHE_MAX_STORE_BYTES", default_value_t = 0)]
+    pub max_store_bytes: u64,
+
+    /// Bytes an eviction brings the store down to, so that eviction runs in
+    /// bursts rather than on every upload. Defaults to 90% of
+    /// `--max-store-bytes`.
+    #[arg(long, env = "MBX_CACHE_EVICT_TO_BYTES")]
+    pub evict_to_bytes: Option<u64>,
+
+    /// Percent of `--max-store-bytes` that the small queue of new blobs holds.
+    #[arg(
+        long,
+        env = "MBX_CACHE_EVICT_SMALL_QUEUE_PERCENT",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u8).range(1..=90)
+    )]
+    pub evict_small_queue_percent: u8,
+
+    /// Seconds between eviction passes.
+    #[arg(
+        long,
+        env = "MBX_CACHE_EVICT_INTERVAL",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub evict_interval: u64,
+}
+
+impl Config {
+    /// The eviction budget, or `None` when the store is unbounded.
+    pub fn eviction_budget(&self) -> anyhow::Result<Option<crate::evict::Budget>> {
+        if self.max_store_bytes == 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.database_url != "memory://",
+            "--max-store-bytes needs PostgreSQL metadata (--database-url)"
+        );
+        let evict_to_bytes = self.evict_to_bytes.unwrap_or(self.max_store_bytes / 10 * 9);
+        anyhow::ensure!(
+            evict_to_bytes <= self.max_store_bytes,
+            "--evict-to-bytes must not exceed --max-store-bytes"
+        );
+        Ok(Some(crate::evict::Budget {
+            max_store_bytes: self.max_store_bytes,
+            evict_to_bytes,
+            small_queue_bytes: self.max_store_bytes / 100
+                * u64::from(self.evict_small_queue_percent),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +224,33 @@ mod tests {
     fn rejects_a_tls_cert_without_a_key() {
         assert!(Config::try_parse_from(["mbx-cache", "--tls-cert", "cert.pem"]).is_err());
         assert!(Config::try_parse_from(["mbx-cache", "--tls-key", "key.pem"]).is_err());
+    }
+
+    #[test]
+    fn derives_the_eviction_budget() {
+        let parse = |args: &[&str]| {
+            Config::try_parse_from(
+                ["mbx-cache", "--database-url", "postgres://cache/cache"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap()
+            .eviction_budget()
+        };
+        assert!(parse(&[]).unwrap().is_none());
+        let budget = parse(&["--max-store-bytes", "1000"]).unwrap().unwrap();
+        assert_eq!(
+            (budget.evict_to_bytes, budget.small_queue_bytes),
+            (900, 100)
+        );
+        assert!(parse(&["--max-store-bytes", "1000", "--evict-to-bytes", "1001"]).is_err());
+        assert!(
+            Config::try_parse_from(["mbx-cache", "--max-store-bytes", "1000"])
+                .unwrap()
+                .eviction_budget()
+                .is_err(),
+            "memory metadata cannot evict"
+        );
     }
 
     #[test]

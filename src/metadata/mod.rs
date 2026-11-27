@@ -1,3 +1,4 @@
+mod fifo;
 mod memory;
 mod postgres;
 
@@ -5,6 +6,7 @@ use crate::model::{ActionResult, Digest, TaskActionManifest};
 use crate::storage::PutOutcome;
 use async_trait::async_trait;
 
+pub use fifo::{EvictionTarget, Fifo, Head, Queue, Verdict};
 pub use memory::MemoryMetadata;
 pub use postgres::PostgresMetadata;
 
@@ -13,6 +15,45 @@ pub enum CommitOutcome {
     Created,
     AlreadyExists,
     Conflict,
+    /// A blob the result names at its top level was evicted after the
+    /// request checked it.
+    MissingBlob,
+}
+
+/// What recording an uploaded blob found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Registered,
+    /// Eviction has removed the blob's rows and has yet to delete its object,
+    /// so the object the put found may vanish. Put it again once the eviction
+    /// has deleted it; that put creates the object and registers.
+    Evicting,
+}
+
+/// What blob storage holds, by eviction queue, as metadata counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreUsage {
+    pub small_blobs: u64,
+    pub small_bytes: u64,
+    pub main_blobs: u64,
+    pub main_bytes: u64,
+    pub ghost_blobs: u64,
+}
+
+impl StoreUsage {
+    pub fn bytes(&self) -> u64 {
+        self.small_bytes + self.main_bytes
+    }
+}
+
+/// A blob whose rows eviction has removed and whose object must go next.
+///
+/// `position` marks this eviction: a blob put again after its object went
+/// gets a new position, so finishing a stale eviction cannot drop its row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Victim {
+    pub digest: Digest,
+    pub position: i64,
 }
 
 pub struct ManifestRecord {
@@ -64,12 +105,15 @@ pub trait MetadataStore: Send + Sync {
     /// put was refused and the object was not rewritten. Moving metadata
     /// forward for an object that did not move is what leaves a row outliving
     /// the object a lifecycle rule expires.
+    ///
+    /// A store that evicts also counts the upload as a use of the blob, and
+    /// answers `Evicting` for an object that eviction is about to delete.
     async fn register_blob(
         &self,
         namespace: &str,
         digest: &Digest,
         stored: PutOutcome,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<RegisterOutcome>;
     /// Forget that a namespace holds a blob storage no longer has.
     ///
     /// A lifecycle rule or an operator can delete an object while its row
@@ -129,6 +173,36 @@ pub trait MetadataStore: Send + Sync {
     /// Stores without durable metadata have nothing to sweep.
     async fn sweep(&self, _older_than_days: u32) -> anyhow::Result<SweepOutcome> {
         Ok(SweepOutcome::default())
+    }
+    /// The bytes and blobs each eviction queue holds.
+    async fn store_usage(&self) -> anyhow::Result<StoreUsage> {
+        anyhow::bail!("this metadata store cannot evict blobs; use PostgreSQL")
+    }
+    /// Run S3-FIFO until the store would hold at most `target.store_bytes`,
+    /// or until `target.max_examined` queue heads have been examined.
+    ///
+    /// In one transaction, it drops the victims' namespace rows and the action
+    /// results that name them at their top level, so from its commit each
+    /// victim reads as a miss. Their objects still exist: delete each, then
+    /// call `forget_evicted`. Returns nothing while another replica evicts.
+    async fn evict(&self, _target: &EvictionTarget) -> anyhow::Result<Vec<Victim>> {
+        anyhow::bail!("this metadata store cannot evict blobs; use PostgreSQL")
+    }
+    /// Take over evictions begun at least `older_than` ago, whose pass
+    /// stopped before it deleted their objects.
+    ///
+    /// Each comes back with a new mark, so no two passes finish the same one.
+    /// `older_than` must exceed the time a pass may spend deleting.
+    async fn restart_stale_evictions(
+        &self,
+        _older_than: std::time::Duration,
+        _limit: u32,
+    ) -> anyhow::Result<Vec<Victim>> {
+        anyhow::bail!("this metadata store cannot evict blobs; use PostgreSQL")
+    }
+    /// Drop the rows of victims whose objects are deleted.
+    async fn forget_evicted(&self, _victims: &[Victim]) -> anyhow::Result<u64> {
+        anyhow::bail!("this metadata store cannot evict blobs; use PostgreSQL")
     }
     /// Stores without a connection pool have nothing to report.
     fn pool_stats(&self) -> Option<PoolStats> {

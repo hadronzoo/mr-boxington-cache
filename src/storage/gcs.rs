@@ -151,6 +151,13 @@ impl BlobStore for GcsStore {
             Err(error) => Err(error.into()),
         }
     }
+
+    async fn delete(&self, digest: &Digest) -> anyhow::Result<()> {
+        match self.store.delete(&self.key(digest)).await {
+            Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +287,10 @@ mod tests {
             );
             assert_eq!(store.get(&digest).await.unwrap().unwrap().size, 10);
         }
+
+        store.delete(&digest).await.unwrap();
+        assert!(store.get(&digest).await.unwrap().is_none());
+        store.delete(&digest).await.unwrap();
 
         tokio::fs::write(source.path(), b"").await.unwrap();
         let empty_digest = Digest {
