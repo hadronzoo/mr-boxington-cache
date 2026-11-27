@@ -2591,7 +2591,7 @@ mod tests {
                 .unwrap();
         assert_eq!(body["action_kinds"]["task"]["action_schema"], 1);
         assert_eq!(body["action_kinds"]["task"]["metadata_schema"], 1);
-        assert_eq!(body["action_kinds"]["build-script"]["action_schema"], 5);
+        assert_eq!(body["action_kinds"]["build-script"]["action_schema"], 6);
         assert_eq!(body["action_kinds"]["build-script"]["metadata_schema"], 1);
         assert_eq!(body["action_kinds"]["cc"]["action_schema"], 1);
         assert_eq!(body["action_kinds"]["cc"]["metadata_schema"], 1);
@@ -2669,6 +2669,36 @@ mod tests {
             publish_compiler_result(&app, &cc_action(&input, 1), "cc").await,
             StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_build_script_actions_whose_profile_does_not_match_the_schema() {
+        let written: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/client-actions/build-script-mbx-1.31.0.json"
+        ))
+        .unwrap();
+        let mut without_profile = written.clone();
+        without_profile.as_object_mut().unwrap().remove("profile");
+        let mut numeric_profile = written.clone();
+        numeric_profile["profile"] = 6.into();
+        let mut null_profile = written.clone();
+        null_profile["profile"] = serde_json::Value::Null;
+        let mut earlier_with_profile = written;
+        earlier_with_profile["version"] = 5.into();
+
+        for malformed in [
+            without_profile,
+            numeric_profile,
+            null_profile,
+            earlier_with_profile,
+        ] {
+            let (app, _directory) = test_app().await;
+            assert_eq!(
+                publish_compiler_result(&app, &canonical(malformed.clone()), "build-script").await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{malformed}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3458,6 +3488,10 @@ mod tests {
                 "build-script",
                 include_bytes!("../tests/fixtures/client-actions/build-script-mbx-1.29.0.json"),
             ),
+            (
+                "build-script",
+                include_bytes!("../tests/fixtures/client-actions/build-script-mbx-1.31.0.json"),
+            ),
         ] {
             let (app, _directory) = test_app().await;
             assert_eq!(
@@ -3512,8 +3546,8 @@ mod tests {
                 "unsupported build-script action schema 1",
             ),
             (
-                build_script_action(&source, 6),
-                "unsupported build-script action schema 6",
+                build_script_action(&source, 7),
+                "unsupported build-script action schema 7",
             ),
             (
                 rustc_action(&source, 2),
