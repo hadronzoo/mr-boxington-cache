@@ -353,6 +353,20 @@ async fn get_blob(
         .map_err(ApiError::internal)
 }
 
+/// Read and discard a request body of at most `limit` bytes.
+async fn drain_body(body: Body, limit: u64) -> Result<(), ApiError> {
+    let mut stream = body.into_data_stream();
+    let mut size = 0_u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| ApiError::bad_request(error.to_string()))?;
+        size = size.saturating_add(chunk.len() as u64);
+        if size > limit {
+            return Err(ApiError::too_large("blob exceeds declared size"));
+        }
+    }
+    Ok(())
+}
+
 async fn put_blob(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -364,6 +378,19 @@ async fn put_blob(
     let digest = parse_digest(parts)?;
     if digest.size > state.max_blob_bytes {
         return Err(ApiError::too_large("blob exceeds configured limit"));
+    }
+    // Parallel jobs often upload the same blob, and a large one costs a full
+    // write to storage. One this namespace already holds needs neither the
+    // spool nor storage: drain the body, so the connection stays usable, and
+    // answer as storage would for a blob it already has.
+    if state
+        .metadata
+        .blob_visible(&namespace, &digest)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        drain_body(body, digest.size).await?;
+        return Ok(StatusCode::NO_CONTENT);
     }
     let _spool = state.spool.reserve(digest.size)?;
     let temp = NamedTempFile::new().map_err(ApiError::internal)?;
@@ -2910,6 +2937,54 @@ mod tests {
         let bytes = digests.iter().map(|digest| digest.size).sum();
         let pack = encode_blob_pack(&entries);
         (digests, pack, bytes)
+    }
+
+    #[tokio::test]
+    async fn answers_a_blob_the_namespace_holds_without_storing_it_again() {
+        let (app, store, _directory) = app_with_slow_store(std::time::Duration::ZERO, None).await;
+        let bytes = b"held by this namespace";
+        let digest = upload_blob(&app, bytes).await;
+        let uri = format!(
+            "/v1/blobs/{}/{}/{}",
+            digest.algorithm, digest.hash, digest.size
+        );
+
+        let response = app
+            .clone()
+            .oneshot(request("PUT", uri.clone(), Body::from(bytes.to_vec())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(store.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Another namespace has to prove it has the bytes.
+        let mut other = request("PUT", uri, Body::from(bytes.to_vec()));
+        other
+            .headers_mut()
+            .insert("mbx-cache-namespace", "other/project".parse().unwrap());
+        assert_eq!(
+            app.oneshot(other).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(store.started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_held_blob_whose_body_overruns_its_digest() {
+        let (app, _directory) = test_app().await;
+        let bytes = b"held";
+        let digest = upload_blob(&app, bytes).await;
+        let uri = format!(
+            "/v1/blobs/{}/{}/{}",
+            digest.algorithm, digest.hash, digest.size
+        );
+
+        let response = app
+            .oneshot(request("PUT", uri, Body::from(b"held and more".to_vec())))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
