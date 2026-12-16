@@ -292,7 +292,6 @@ mod tests {
             "--s3-endpoint",
             &endpoint,
             "--s3-path-style",
-            "true",
             "--s3-prefix",
             &prefix,
         ])

@@ -162,6 +162,9 @@ jobs:
     env:
       MBX_CACHE_TEST_AZURITE: "1"
       MBX_CACHE_TEST_DATABASE_URL: postgres://cache:cache@127.0.0.1:5432/cache
+      MBX_CACHE_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -185,6 +188,21 @@ jobs:
             fi
             sleep 1
           done
+          exit 1
+      # moto rather than MinIO, which no longer publishes container images.
+      # It enforces conditional writes, multipart completion included.
+      - name: Start the moto S3 server
+        run: |
+          nohup pipx run --spec 'moto[server]==5.2.7' moto_server -p 9000 \
+            > "$RUNNER_TEMP/moto.log" 2>&1 &
+          for _ in {1..60}; do
+            if aws --endpoint-url "$MBX_CACHE_TEST_S3_ENDPOINT" --region us-east-1 \
+              s3 mb s3://cache; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/moto.log"
           exit 1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
